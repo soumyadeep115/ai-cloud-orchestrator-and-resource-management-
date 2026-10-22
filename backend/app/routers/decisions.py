@@ -31,8 +31,18 @@ def decision_history(cluster_id: int, limit: int = 20, db: Session = Depends(get
         .order_by(Decision.ts.desc()).limit(min(limit, 200))
     ).all()
     return [
-        {"ts": r.ts, "source": r.source, "action": r.action, "prev_pods": r.prev_pods,
-         "next_pods": r.next_pods, "predicted_value": r.predicted_value,
-         "confidence": r.confidence, "reasoning": r.reasoning}
+
+        {
+            "ts": r.ts,
+            "source": r.source,
+            "action": r.action,
+            "prev_pods": r.prev_pods,
+            "next_pods": r.next_pods,
+            "predicted_value": r.predicted_value,
+            "confidence": r.confidence,
+            "reasoning": r.reasoning,
+            "cost_estimate": r.cost_estimate,
+        }
+
         for r in rows
     ]

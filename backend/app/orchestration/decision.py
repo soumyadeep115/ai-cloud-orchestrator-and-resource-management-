@@ -115,18 +115,26 @@ class ScalingDecision:
         d["ts"] = self.ts.isoformat()
         return d
 
-    def to_db_fields(self) -> dict:
-        """Map onto the existing `decisions` table CHECK constraints
-        (source in 'threshold'|'ml'; action in 'scale_up'|'scale_down'|'no_action')."""
+
+    def to_db_fields(self, cost_estimate: float | None = None) -> dict:
+        """Map the decision onto the existing decisions table."""
         return {
-            "source": "threshold" if self.source == "reactive_fallback" else "ml",
-            "action": "no_action" if self.action == "hold" else self.action,
+            "source": (
+                "threshold"
+                if self.source == "reactive_fallback"
+                else "ml"
+            ),
+            "action": (
+                "no_action" if self.action == "hold" else self.action
+            ),
             "prev_pods": self.prev_replicas,
             "next_pods": self.next_replicas,
             "predicted_value": self.predicted_rate,
             "confidence": self.confidence,
             "reasoning": self.reason,
+            "cost_estimate": cost_estimate,
         }
+
 
 
 # =====================================================================
@@ -384,8 +392,26 @@ def decide_scaling_action(cluster_id: int, commit: bool = False, current_replica
 
         decision = decide(rows_chrono, predicted, state)
 
+
         if commit:
-            db.add(Decision(cluster_id=cluster_id, ts=decision.ts, **decision.to_db_fields()))
+            from ..services.cost_service import estimate_hourly_cost
+
+            # prev_replicas represents the running replica count
+            # at the time this scaling decision was made.
+            cost_estimate = estimate_hourly_cost(
+                decision.prev_replicas
+            )
+
+            db.add(
+                Decision(
+                    cluster_id=cluster_id,
+                    ts=decision.ts,
+                    **decision.to_db_fields(
+                        cost_estimate=cost_estimate
+                    ),
+                )
+            )
             db.commit()
+
 
     return decision
