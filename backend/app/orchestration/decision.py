@@ -26,6 +26,7 @@ The core function `decide()` is pure (no DB, no model import).
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 from dataclasses import asdict, dataclass
@@ -84,6 +85,19 @@ class ScalerState:
 
 
 @dataclass
+class EventDemand:
+    """Replica requirement contributed by a scheduled event (see services/event_lifecycle.py).
+    Built by the DB wrapper; decide() itself stays pure."""
+    event_id: int
+    name: str
+    status: str                       # preparing | active
+    target_replicas: Optional[int]    # already bounded by the event's min/max and safety ceilings
+    est_peak_rate: Optional[float]    # req/s (average over the peak window) - an ESTIMATE
+    method: str                       # historical | operator_assumptions | fallback
+    n_events: int = 1                 # overlapping events on this cluster (highest target wins)
+
+
+@dataclass
 class VolatilitySignal:
     regime: str                 # stable | moderate | volatile | unknown
     mean_jump: Optional[float]  # mean |delta request_rate| over the window (req/s)
@@ -109,6 +123,14 @@ class ScalingDecision:
     cooldown_blocked: bool
     reason: str
     ts: datetime
+    # --- scheduled-event integration (all default to "no event") ---
+    trigger: str = "controller"     # event | ml | controller | fallback
+    event_id: Optional[int] = None
+    event_name: Optional[str] = None
+    event_target: Optional[int] = None
+    event_estimated_rate: Optional[float] = None
+    event_method: Optional[str] = None
+    event_binding: bool = False     # True when the event floor raised the target
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -116,12 +138,21 @@ class ScalingDecision:
         return d
 
 
-    def to_db_fields(self, cost_estimate: float | None = None) -> dict:
+    def to_db_fields(
+        self,
+        cost_estimate: float | None = None,
+        threshold_pods: int | None = None,
+        threshold_cost_estimate: float | None = None,
+        mode: str | None = None,
+    ) -> dict:
         """Map the decision onto the existing decisions table."""
         return {
+            # `source` is limited to 'threshold' | 'ml' by a CHECK constraint, so an
+            # event-driven decision (rule-based, not ML) is stored as 'threshold';
+            # the `trigger` column below says what really drove it.
             "source": (
                 "threshold"
-                if self.source == "reactive_fallback"
+                if self.source in ("reactive_fallback", "event")
                 else "ml"
             ),
             "action": (
@@ -133,6 +164,13 @@ class ScalingDecision:
             "confidence": self.confidence,
             "reasoning": self.reason,
             "cost_estimate": cost_estimate,
+            "mode": mode,
+            "threshold_pods": threshold_pods,
+            "threshold_cost_estimate": threshold_cost_estimate,
+            "trigger": self.trigger,
+            "event_id": self.event_id,
+            "event_target_pods": self.event_target,
+            "event_estimated_rate": self.event_estimated_rate,
         }
 
 
@@ -224,11 +262,25 @@ def decide(
     predicted_rate: Optional[float],
     state: ScalerState,
     now: Optional[datetime] = None,
+    event: Optional[EventDemand] = None,
 ) -> ScalingDecision:
     """rows_chronological: dicts with at least 'request_rate' (oldest -> newest).
-    predicted_rate: model output in req/s, or None if unavailable."""
+    predicted_rate: model output in req/s, or None if unavailable.
+    event: optional scheduled-event requirement. It can only RAISE the target
+    (N = max(normal target, event target)); it never lowers it, never bypasses the
+    MAX_REPLICAS ceiling, and the per-cycle step limit still applies."""
     now = now or datetime.now(timezone.utc)
     cur = _clamp(state.current_replicas, MIN_REPLICAS, MAX_REPLICAS)
+
+    event_target = None
+    event_fields: dict = {}
+    if event is not None and event.target_replicas is not None:
+        event_target = _clamp(int(event.target_replicas), MIN_REPLICAS, MAX_REPLICAS)
+        event_fields = dict(
+            event_id=event.event_id, event_name=event.name, event_target=event_target,
+            event_estimated_rate=None if event.est_peak_rate is None else round(event.est_peak_rate, 3),
+            event_method=event.method,
+        )
 
     rates = [r.get("request_rate") for r in rows_chronological]
     current_rate, idle = _current_rate(rates)
@@ -240,15 +292,25 @@ def decide(
 
     # No current load reading at all -> nothing safe to act on.
     if current_rate is None:
+        # A scheduled event does not need live readings: honour its floor even when
+        # the poller is down. Without an event this is exactly the old behaviour.
+        nxt, binding = cur, False
+        reason = f"No recent request_rate readings available; holding at {cur} replicas."
+        if event_target is not None and event_target > cur:
+            nxt, binding = min(event_target, cur + MAX_STEP_UP), True
+            reason = (f"No recent request_rate readings available. {_event_note(event, event_target)} "
+                      f"Moving {cur} -> {nxt} replicas toward the event target.")
+        elif event_target is not None:
+            reason += " " + _event_note(event, event_target)
         return ScalingDecision(
-            action="hold", magnitude=0, prev_replicas=cur, next_replicas=cur,
-            source="reactive_fallback", regime=vol.regime, confidence=0.0,
+            action="scale_up" if nxt > cur else "hold", magnitude=nxt - cur,
+            prev_replicas=cur, next_replicas=nxt,
+            source="event" if binding else "reactive_fallback", regime=vol.regime, confidence=0.0,
             mean_jump=vol.mean_jump, current_rate=None, predicted_rate=predicted_rate,
             reactive_target=None, model_target=None, blended_target=None,
-            step_capped=False, cooldown_blocked=False,
-            reason="No recent request_rate readings available; holding at "
-                   f"{cur} replicas.",
-            ts=now,
+            step_capped=binding and nxt < event_target, cooldown_blocked=False,
+            reason=reason, ts=now,
+            trigger="event" if binding else "fallback", event_binding=binding, **event_fields,
         )
 
     # Confidence = weight for the prediction; 0 if there is no prediction.
@@ -270,6 +332,15 @@ def decide(
         source = "reactive_fallback"
     blended = _clamp(blended, MIN_REPLICAS, MAX_REPLICAS)
 
+    # Scheduled event: N = max(normal target, event target). Applied BEFORE the step
+    # limit and cooldown so those safeguards still govern how fast we move.
+    normal_blended, normal_source = blended, source
+    event_binding = False
+    if event_target is not None and event_target > blended:
+        blended = event_target
+        event_binding = True
+        source = "event"
+
     # Safeguard 1: bound how far one cycle may move the replica count.
     nxt = _clamp(blended, cur - MAX_STEP_DOWN, cur + MAX_STEP_UP)
     step_capped = nxt != blended
@@ -283,10 +354,15 @@ def decide(
 
     action = "scale_up" if nxt > cur else "scale_down" if nxt < cur else "hold"
 
-    reason = _explain(vol, confidence, source, current_rate, predicted_rate,
-                      r_target, m_target, blended, cur, nxt, step_capped,
+    reason = _explain(vol, confidence, normal_source, current_rate, predicted_rate,
+                      r_target, m_target, normal_blended, cur, nxt, step_capped,
                       cooldown_blocked)
-    
+    if event_target is not None:
+        note = _event_note(event, event_target)
+        if event_binding:
+            note += f" It raised the target from {normal_blended} to {event_target}."
+        reason = note + " " + reason
+
     if idle:
         reason = (f"No traffic: request_rate missing for the last {IDLE_NULL_ROWS}+ "
                   f"samples, treated as 0 req/s. ") + reason
@@ -300,7 +376,24 @@ def decide(
         reactive_target=r_target, model_target=m_target, blended_target=blended,
         step_capped=step_capped, cooldown_blocked=cooldown_blocked,
         reason=reason, ts=now,
+        trigger=_trigger(source, event_binding),
+        event_binding=event_binding, **event_fields,
     )
+
+
+def _trigger(source: str, event_binding: bool) -> str:
+    """What drove this decision: event | ml | controller (static rule) | fallback."""
+    if event_binding:
+        return "event"
+    if source in ("model", "blended"):
+        return "ml"
+    return "controller" if STATIC_ONLY else "fallback"
+
+
+def _event_note(event: EventDemand, event_target: int) -> str:
+    rate = "n/a" if event.est_peak_rate is None else f"{event.est_peak_rate:.2f} req/s"
+    return (f"Scheduled event '{event.name}' (#{event.event_id}, {event.status}) needs >= {event_target} "
+            f"replicas (estimated peak {rate}, basis: {event.method}).")
 
 
 def _explain(vol, confidence, source, current_rate, predicted_rate, r_target,
@@ -390,24 +483,48 @@ def decide_scaling_action(cluster_id: int, commit: bool = False, current_replica
             except InsufficientDataError:
                 predicted = None
 
-        decision = decide(rows_chrono, predicted, state)
+        # Scheduled-event floor (one indexed read of the stored estimate). Any failure here
+        # - e.g. the scheduled_events table not migrated yet - degrades to "no event".
+        event = None
+        try:
+            from ..services.event_lifecycle import get_event_demand
+            with db.begin_nested():
+                event = get_event_demand(db, cluster_id, _now)
+        except Exception as exc:
+            logging.getLogger("orchestrator.events").warning(
+                "event lookup skipped for cluster %s: %s: %s", cluster_id, type(exc).__name__, exc)
+
+        decision = decide(rows_chrono, predicted, state, event=event)
 
 
         if commit:
             from ..services.cost_service import estimate_hourly_cost
 
-            # prev_replicas represents the running replica count
-            # at the time this scaling decision was made.
-            cost_estimate = estimate_hourly_cost(
-                decision.prev_replicas
-            )
+            # Replica ceiling that will really be applied. In live mode the
+            # actuator caps at ACTUATE_MAX_REPLICAS, so cost the capped value.
+            live_cap = MAX_REPLICAS
+            if os.getenv("ACTUATE", "false").strip().lower() in ("1", "true", "yes"):
+                live_cap = min(MAX_REPLICAS, int(os.getenv("ACTUATE_MAX_REPLICAS", "6")))
+
+            # Cost of the pod count this decision leaves the cluster running with.
+            chosen_pods = _clamp(decision.next_replicas, MIN_REPLICAS, live_cap)
+            cost_estimate = estimate_hourly_cost(chosen_pods)
+
+            # Counterfactual: what the plain reactive threshold rule would run.
+            # (reactive_target is None while the regime is unknown -> same as chosen.)
+            alt = decision.reactive_target if decision.reactive_target is not None else decision.next_replicas
+            threshold_pods = _clamp(alt, MIN_REPLICAS, live_cap)
+            threshold_cost = estimate_hourly_cost(threshold_pods)
 
             db.add(
                 Decision(
                     cluster_id=cluster_id,
                     ts=decision.ts,
                     **decision.to_db_fields(
-                        cost_estimate=cost_estimate
+                        cost_estimate=cost_estimate,
+                        threshold_pods=threshold_pods,
+                        threshold_cost_estimate=threshold_cost,
+                        mode=DECISION_MODE,
                     ),
                 )
             )

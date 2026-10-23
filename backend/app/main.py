@@ -4,6 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .routers.clusters import router as clusters_router
 from .routers.predictions import router as predictions_router
 from .routers.decisions import router as decisions_router
+from .routers.scheduled_events import router as scheduled_events_router
 
 
 app = FastAPI(
@@ -26,6 +27,7 @@ app.add_middleware(
 app.include_router(clusters_router)
 app.include_router(predictions_router)
 app.include_router(decisions_router)
+app.include_router(scheduled_events_router)
 
 @app.get("/health")
 def health():

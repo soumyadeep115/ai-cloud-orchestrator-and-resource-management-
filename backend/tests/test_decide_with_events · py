@@ -1,0 +1,145 @@
+"""decide() with and without a scheduled-event requirement. Pure: no DB, no model, no Kubernetes."""
+
+from datetime import datetime, timezone
+
+import pytest
+
+from app.orchestration import decision as d
+
+NOW = datetime(2026, 10, 25, 10, 0, tzinfo=timezone.utc)
+
+
+def rows(rate, n=6):
+    return [{"request_rate": rate} for _ in range(n)]
+
+
+def ev(target, rate=6.67, method="operator_assumptions", status="preparing", event_id=7):
+    return d.EventDemand(event_id=event_id, name="Registration", status=status,
+                         target_replicas=target, est_peak_rate=rate, method=method)
+
+
+def state(replicas, last_scale=None):
+    return d.ScalerState(current_replicas=replicas, last_scale_ts=last_scale)
+
+
+@pytest.fixture(params=["static", "ml", "ml_safe"])
+def mode(request, monkeypatch):
+    """Run the test under each decision mode (the module reads these flags at import time)."""
+    monkeypatch.setattr(d, "STATIC_ONLY", request.param == "static")
+    monkeypatch.setattr(d, "ASYMMETRIC_TRUST", request.param == "ml_safe")
+    return request.param
+
+
+# ---- no event: behaviour unchanged ----------------------------------------
+
+def test_no_event_is_identical_to_old_call(mode):
+    a = d.decide(rows(2.0), 3.0, state(2), NOW)
+    b = d.decide(rows(2.0), 3.0, state(2), NOW, event=None)
+    assert a.to_dict() == b.to_dict()
+    assert a.event_id is None and a.event_binding is False and "Scheduled event" not in a.reason
+
+
+def test_event_without_target_has_no_effect(mode):
+    base = d.decide(rows(2.0), None, state(2), NOW)
+    other = d.decide(rows(2.0), None, state(2), NOW, event=ev(None))
+    assert (other.next_replicas, other.action, other.trigger) == (base.next_replicas, base.action, base.trigger)
+    assert other.event_id is None
+
+
+# ---- event floor ---------------------------------------------------------
+
+def test_event_raises_target_but_step_limit_still_applies(mode):
+    r = d.decide(rows(2.0), None, state(2), NOW, event=ev(6))
+    assert r.action == "scale_up"
+    assert r.next_replicas == 2 + d.MAX_STEP_UP          # 4, not 6: bounded per cycle
+    assert r.step_capped and r.event_binding and r.trigger == "event" and r.source == "event"
+    assert (r.event_id, r.event_target, r.event_method) == (7, 6, "operator_assumptions")
+    assert "Scheduled event 'Registration'" in r.reason and "raised the target" in r.reason
+
+
+def test_event_reaches_target_over_cycles_then_holds(mode):
+    cur, seq = 2, []
+    for _ in range(4):
+        r = d.decide(rows(2.0), None, state(cur), NOW, event=ev(6))
+        seq.append(r.next_replicas)
+        cur = r.next_replicas
+    assert seq == [4, 6, 6, 6]            # no oscillation, no repeated scale actions once at target
+
+
+def test_event_floor_blocks_scale_down_that_normal_logic_would_make(mode):
+    without = d.decide(rows(2.0), None, state(6), NOW)
+    with_ev = d.decide(rows(2.0), None, state(6), NOW, event=ev(6, status="active"))
+    assert without.action == "scale_down" and without.next_replicas == 5
+    assert with_ev.action == "hold" and with_ev.next_replicas == 6
+
+
+def test_event_never_lowers_a_higher_normal_target(mode):
+    # heavy real load needs more than the event's target; the event must not cap it
+    r = d.decide(rows(30.0), None, state(6), NOW, event=ev(3, status="active"))
+    assert r.next_replicas >= 7
+    assert r.event_binding is False and r.trigger != "event"
+    assert r.event_id == 7                               # still reported as "in force"
+
+
+def test_event_target_cannot_exceed_project_maximum(mode):
+    r = d.decide(rows(2.0), None, state(d.MAX_REPLICAS - 1), NOW, event=ev(99))
+    assert r.event_target == d.MAX_REPLICAS and r.next_replicas == d.MAX_REPLICAS
+
+
+def test_event_works_without_any_metrics(mode):
+    r = d.decide([], None, state(2), NOW, event=ev(5))
+    assert r.next_replicas == 4 and r.trigger == "event" and "No recent request_rate" in r.reason
+    none = d.decide([], None, state(2), NOW)
+    assert none.action == "hold" and none.reason.startswith("No recent request_rate readings available; holding")
+
+
+# ---- interaction with the modes -------------------------------------------
+
+def test_event_protects_against_a_low_model_forecast(monkeypatch):
+    """ml (no safety): a low forecast would pull capacity down; the event floor holds it."""
+    monkeypatch.setattr(d, "STATIC_ONLY", False)
+    monkeypatch.setattr(d, "ASYMMETRIC_TRUST", False)
+    stable = rows(2.0)
+    plain = d.decide(stable, 1.0, state(6), NOW)
+    guarded = d.decide(stable, 1.0, state(6), NOW, event=ev(6, status="active"))
+    assert plain.next_replicas == 5 and guarded.next_replicas == 6 and guarded.trigger == "event"
+
+
+def test_ml_safe_can_still_add_more_than_the_event(monkeypatch):
+    monkeypatch.setattr(d, "STATIC_ONLY", False)
+    monkeypatch.setattr(d, "ASYMMETRIC_TRUST", True)
+    r = d.decide(rows(2.0), 40.0, state(2), NOW, event=ev(3))   # model forecasts a big surge
+    assert r.model_target >= 10 and r.blended_target >= 3
+    assert r.next_replicas == 4 and r.trigger == "ml"            # ML wanted more than the event
+
+
+def test_static_mode_labels_the_controller(monkeypatch):
+    monkeypatch.setattr(d, "STATIC_ONLY", True)
+    monkeypatch.setattr(d, "ASYMMETRIC_TRUST", False)
+    assert d.decide(rows(30.0), None, state(2), NOW).trigger == "controller"
+
+
+def test_trigger_labels_for_normal_paths(monkeypatch):
+    monkeypatch.setattr(d, "STATIC_ONLY", False)
+    monkeypatch.setattr(d, "ASYMMETRIC_TRUST", False)
+    ml = d.decide(rows(2.0), 20.0, state(2), NOW)
+    assert ml.source in ("model", "blended") and ml.trigger == "ml"
+    fb = d.decide(rows(2.0), None, state(2), NOW)
+    assert fb.source == "reactive_fallback" and fb.trigger == "fallback"
+
+
+# ---- safeguards still apply -----------------------------------------------
+
+def test_scale_down_cooldown_still_applies_without_event_floor(mode):
+    last = datetime(2026, 10, 25, 9, 59, tzinfo=timezone.utc)     # 60 s ago < 120 s cooldown
+    r = d.decide(rows(2.0), None, state(6, last_scale=last), NOW)
+    assert r.cooldown_blocked and r.next_replicas == 6
+
+
+def test_db_fields_map_event_decision_onto_existing_constraint(mode):
+    r = d.decide(rows(2.0), None, state(2), NOW, event=ev(6))
+    f = r.to_db_fields(mode=mode)
+    assert f["source"] in ("threshold", "ml")             # CHECK constraint on decisions.source
+    assert f["source"] == "threshold"
+    assert f["trigger"] == "event" and f["event_id"] == 7 and f["event_target_pods"] == 6
+    assert f["event_estimated_rate"] == pytest.approx(6.67)

@@ -8,6 +8,7 @@ import usePolling from "./hooks/usePolling";
 import { isNum } from "./lib/format";
 import { latest, normalizeMetrics, values, withWorkloadReplicas } from "./lib/metrics";
 import DecisionsView from "./views/DecisionsView";
+import EventsView from "./views/EventsView";
 import LatencyView from "./views/LatencyView";
 import OverviewView from "./views/OverviewView";
 import PodsView from "./views/PodsView";
@@ -21,6 +22,7 @@ const VIEWS = {
   traffic: TrafficView,
   resources: ResourcesView,
   decisions: DecisionsView,
+  events: EventsView,
 };
 const TITLES = Object.fromEntries(NAV.flatMap((g) => g.items.map((i) => [i.id, i.label])));
 

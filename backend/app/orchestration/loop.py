@@ -22,6 +22,7 @@ from sqlalchemy import func, select
 from ..database import SessionLocal
 from ..models import Cluster, Metric
 from .decision import DECISION_MODE, decide_scaling_action
+from .event_scheduler import maybe_tick
 
 CLUSTER_NAMES = [c.strip() for c in os.getenv("DECISION_CLUSTERS", "cluster-b").split(",") if c.strip()]
 INTERVAL_SECONDS = int(os.getenv("DECISION_INTERVAL_SECONDS", "15"))
@@ -53,6 +54,9 @@ def main():
         _check_cluster_access()
 
     while True:
+        # Scheduled events: refresh lifecycle state + stored estimates (DB only, rate-limited,
+        # never raises). The decision below picks the stored event floor up on its own.
+        maybe_tick()
         for name in CLUSTER_NAMES:
             try:
                 with SessionLocal() as db:
@@ -74,7 +78,10 @@ def main():
                 d = decide_scaling_action(cid, commit=True, current_replicas=actual)
                 last_seen[cid] = latest
                 line = (f"[{d.ts:%H:%M:%S}] {name}: {d.action} {d.prev_replicas}->{d.next_replicas} "
-                        f"({d.source}, {d.regime}, conf {d.confidence})")
+                        f"({d.source}, {d.regime}, conf {d.confidence}, trigger {d.trigger})")
+                if d.event_id is not None:
+                    line += (f" [event #{d.event_id} '{d.event_name}' target {d.event_target}"
+                             f"{' BINDING' if d.event_binding else ''}, est {d.event_estimated_rate} req/s via {d.event_method}]")
 
                 if ACTUATE:
                     target = actuator.clamp_live(d.next_replicas)
