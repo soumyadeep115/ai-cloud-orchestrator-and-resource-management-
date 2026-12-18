@@ -29,16 +29,16 @@ DB_CONFIG = dict(
     password="orchestrator_dev_password",
 )
 
-# How many past samples to look back for lag/rolling features
 LAGS = [1, 2, 3]
-ROLLING_WINDOW = 5          # samples (not minutes — intervals differ per source)
+ROLLING_WINDOW = 5
 
-# Prediction horizon, in SAMPLES, set separately per source since their
-# poll intervals differ (live: ~15s, trace: 300s already-grouped).
-# LIVE_HORIZON=4 at a 15s interval ~= 60 seconds ahead — a genuinely
-# useful lead time for proactive scaling, and far enough out that
-# "predict = last value" stops being a near-free win.
-LIVE_HORIZON = 4
+# Live data timing configuration
+EXPECTED_INTERVAL_SECONDS = 15
+LIVE_HORIZON_SECONDS = 60
+TARGET_TOLERANCE_SECONDS = 8
+MAX_GAP_SECONDS = 30
+
+# Existing row-based horizons
 TRACE_HORIZON = 1
 
 
@@ -64,6 +64,20 @@ def fetch_trace(conn):
     df = pd.read_sql(query, conn)
     return df
 
+def assign_sessions(df):
+    df = df.copy()
+
+    df["ts"] = pd.to_datetime(df["ts"], utc=True)
+    df = df.sort_values("ts").reset_index(drop=True)
+
+    df["gap_seconds"] = df["ts"].diff().dt.total_seconds()
+
+    df["session_id"] = (
+        (df["gap_seconds"] > MAX_GAP_SECONDS)
+        | (df["gap_seconds"] <= 0)
+    ).cumsum()
+
+    return df
 
 def add_lag_rolling_features(df, value_cols, target_col, horizon):
     """Adds lag_N and rolling mean/std columns for each value_col, plus
@@ -71,12 +85,77 @@ def add_lag_rolling_features(df, value_cols, target_col, horizon):
     df = df.copy()
 
     for col in value_cols:
-        for lag in LAGS:
-            df[f"{col}_lag{lag}"] = df[col].shift(lag)
-        df[f"{col}_roll_mean"] = df[col].rolling(ROLLING_WINDOW).mean()
-        df[f"{col}_roll_std"] = df[col].rolling(ROLLING_WINDOW).std()
 
-    df["target"] = df[target_col].shift(-horizon)
+        if "session_id" in df.columns:
+            grouped = df.groupby("session_id")[col]
+
+            for lag in LAGS:
+                df[f"{col}_lag{lag}"] = grouped.shift(lag)
+
+            df[f"{col}_roll_mean"] = grouped.transform(
+                lambda x: x.rolling(ROLLING_WINDOW).mean()
+            )
+
+            df[f"{col}_roll_std"] = grouped.transform(
+                lambda x: x.rolling(ROLLING_WINDOW).std()
+            )
+
+        else:
+            for lag in LAGS:
+                df[f"{col}_lag{lag}"] = df[col].shift(lag)
+
+            df[f"{col}_roll_mean"] = df[col].rolling(ROLLING_WINDOW).mean()
+            df[f"{col}_roll_std"] = df[col].rolling(ROLLING_WINDOW).std()
+
+    if "session_id" in df.columns:
+
+        df["desired_target_ts"] = (
+            df["ts"] + pd.Timedelta(seconds=LIVE_HORIZON_SECONDS)
+        )
+
+        future = df[
+            ["session_id", "ts", target_col]
+        ].dropna(subset=[target_col]).rename(columns={
+            "ts": "target_ts",
+            target_col: "target"
+        })
+        
+        # Validate the timing of historical observations
+        valid_history = pd.Series(True, index=df.index)
+
+        for lag in range(1, ROLLING_WINDOW):
+
+            previous_ts = df.groupby("session_id")["ts"].shift(lag)
+
+            actual_age = (
+                df["ts"] - previous_ts
+            ).dt.total_seconds()
+
+            expected_age = lag * EXPECTED_INTERVAL_SECONDS
+
+            valid_history &= actual_age.between(
+                expected_age - TARGET_TOLERANCE_SECONDS,
+                expected_age + TARGET_TOLERANCE_SECONDS
+            )
+
+        df = df.loc[valid_history].copy()
+
+        df = pd.merge_asof(
+            df.sort_values("desired_target_ts"),
+            future.sort_values("target_ts"),
+            left_on="desired_target_ts",
+            right_on="target_ts",
+            by="session_id",
+            direction="nearest",
+            tolerance=pd.Timedelta(seconds=TARGET_TOLERANCE_SECONDS)
+        )
+
+        df["actual_horizon_seconds"] = (
+            df["target_ts"] - df["ts"]
+            ).dt.total_seconds()
+
+    else:
+        df["target"] = df[target_col].shift(-horizon)
 
     # Drop rows that don't have full lookback (start) or lookahead (end)
     df = df.dropna().reset_index(drop=True)
@@ -103,18 +182,40 @@ def main():
 
     # --- Live data (cluster-b): target = request_rate, HORIZON steps ahead ---
     live_raw = fetch_live_cluster_b(conn)
+    live_raw = assign_sessions(live_raw)
+
     print(f"Live (cluster-b) raw rows: {len(live_raw)}")
+    print(f"Total sessions: {live_raw['session_id'].nunique()}")    
 
     live_feat = add_lag_rolling_features(
         live_raw,
         value_cols=["cpu_percent", "memory_percent", "request_rate", "latency_ms"],
         target_col="request_rate",
-        horizon=LIVE_HORIZON,
+        horizon=None,
     )
     print(f"Live rows after feature engineering (lookback/lookahead dropped): {len(live_feat)}")
-    print(f"Live horizon: {LIVE_HORIZON} samples (~{LIVE_HORIZON * 15}s ahead at a 15s poll interval)")
+    if live_feat.empty:
+        raise RuntimeError("No valid live forecasting samples found.")
+
+    print("\nActual prediction horizon statistics:")
+    print(live_feat["actual_horizon_seconds"].describe())
+
+    print(
+        f"Retained rows: {len(live_feat)} / {len(live_raw)}"
+    )
 
     live_train, live_test = chronological_split(live_feat)
+    if live_train.empty or live_test.empty:
+        raise RuntimeError("Insufficient samples for train/test split.")
+
+    test_start_ts = live_test["ts"].min()
+
+    live_train = live_train[
+        live_train["target_ts"] < test_start_ts
+    ].copy()
+
+    if live_train.empty:
+        raise RuntimeError("No training samples remain after leakage prevention.")
     live_train.to_csv("live_train.csv", index=False)
     live_test.to_csv("live_test.csv", index=False)
     print(f"Live train/test: {len(live_train)} / {len(live_test)}")
