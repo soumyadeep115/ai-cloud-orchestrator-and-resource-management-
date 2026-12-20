@@ -21,6 +21,23 @@ import psycopg2
 import pandas as pd
 import numpy as np
 
+import os
+import sys
+
+sys.path.insert(
+    0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+
+from app.ml.features import (
+    LAGS,
+    ROLLING_WINDOW,
+    LIVE_HORIZON_SECONDS,
+    TARGET_TOLERANCE_SECONDS,
+    assign_sessions,
+    valid_history_mask,
+    add_live_history_features
+)
+
 DB_CONFIG = dict(
     host="localhost",
     port=5434,
@@ -28,15 +45,6 @@ DB_CONFIG = dict(
     user="orchestrator",
     password="orchestrator_dev_password",
 )
-
-LAGS = [1, 2, 3]
-ROLLING_WINDOW = 5
-
-# Live data timing configuration
-EXPECTED_INTERVAL_SECONDS = 15
-LIVE_HORIZON_SECONDS = 60
-TARGET_TOLERANCE_SECONDS = 8
-MAX_GAP_SECONDS = 30
 
 # Existing row-based horizons
 TRACE_HORIZON = 1
@@ -64,48 +72,26 @@ def fetch_trace(conn):
     df = pd.read_sql(query, conn)
     return df
 
-def assign_sessions(df):
-    df = df.copy()
-
-    df["ts"] = pd.to_datetime(df["ts"], utc=True)
-    df = df.sort_values("ts").reset_index(drop=True)
-
-    df["gap_seconds"] = df["ts"].diff().dt.total_seconds()
-
-    df["session_id"] = (
-        (df["gap_seconds"] > MAX_GAP_SECONDS)
-        | (df["gap_seconds"] <= 0)
-    ).cumsum()
-
-    return df
-
 def add_lag_rolling_features(df, value_cols, target_col, horizon):
     """Adds lag_N and rolling mean/std columns for each value_col, plus
     a `target` column = target_col shifted `horizon` steps into the future."""
     df = df.copy()
 
-    for col in value_cols:
+    if "session_id" in df.columns:
+        df = add_live_history_features(df, value_cols)
 
-        if "session_id" in df.columns:
-            grouped = df.groupby("session_id")[col]
-
-            for lag in LAGS:
-                df[f"{col}_lag{lag}"] = grouped.shift(lag)
-
-            df[f"{col}_roll_mean"] = grouped.transform(
-                lambda x: x.rolling(ROLLING_WINDOW).mean()
-            )
-
-            df[f"{col}_roll_std"] = grouped.transform(
-                lambda x: x.rolling(ROLLING_WINDOW).std()
-            )
-
-        else:
+    else:
+        for col in value_cols:
             for lag in LAGS:
                 df[f"{col}_lag{lag}"] = df[col].shift(lag)
 
-            df[f"{col}_roll_mean"] = df[col].rolling(ROLLING_WINDOW).mean()
-            df[f"{col}_roll_std"] = df[col].rolling(ROLLING_WINDOW).std()
+            df[f"{col}_roll_mean"] = df[col].rolling(
+                ROLLING_WINDOW
+            ).mean()
+
+            df[f"{col}_roll_std"] = df[col].rolling(
+                ROLLING_WINDOW
+            ).std()
 
     if "session_id" in df.columns:
 
@@ -121,24 +107,7 @@ def add_lag_rolling_features(df, value_cols, target_col, horizon):
         })
         
         # Validate the timing of historical observations
-        valid_history = pd.Series(True, index=df.index)
-
-        for lag in range(1, ROLLING_WINDOW):
-
-            previous_ts = df.groupby("session_id")["ts"].shift(lag)
-
-            actual_age = (
-                df["ts"] - previous_ts
-            ).dt.total_seconds()
-
-            expected_age = lag * EXPECTED_INTERVAL_SECONDS
-
-            valid_history &= actual_age.between(
-                expected_age - TARGET_TOLERANCE_SECONDS,
-                expected_age + TARGET_TOLERANCE_SECONDS
-            )
-
-        df = df.loc[valid_history].copy()
+        df = df.loc[valid_history_mask(df)].copy()
 
         df = pd.merge_asof(
             df.sort_values("desired_target_ts"),

@@ -67,6 +67,7 @@ CREATE TABLE predictions (
     id                      BIGSERIAL PRIMARY KEY,
     cluster_id              INT NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
     ts                      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    forecast_origin_ts      TIMESTAMPTZ,
     horizon_seconds         INT NOT NULL,   -- how far ahead this prediction looks
     predicted_request_rate  DOUBLE PRECISION,
     actual_request_rate     DOUBLE PRECISION   -- filled in once the real value arrives

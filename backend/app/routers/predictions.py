@@ -30,12 +30,16 @@ async def predict_cluster_load(cluster_id: int, db: Session = Depends(get_db)):
 
     rows = db.scalars(
         select(Metric)
-        .where(Metric.cluster_id == cluster_id)
+        .where(
+            Metric.cluster_id == cluster_id,
+            Metric.source == "live_poller"
+        )
         .order_by(Metric.ts.desc())
         .limit(FETCH_ROWS)
     ).all()
     rows_chronological = [
         {
+            "ts": r.ts,
             "cpu_percent": r.cpu_percent,
             "memory_percent": r.memory_percent,
             "request_rate": r.request_rate,
@@ -45,7 +49,7 @@ async def predict_cluster_load(cluster_id: int, db: Session = Depends(get_db)):
     ]
 
     try:
-        predicted = predict_request_rate(rows_chronological)
+        predicted = predict_request_rate(rows_chronological, require_fresh=True)
     except InsufficientDataError as e:
         raise HTTPException(status_code=422, detail=str(e))
 
@@ -55,6 +59,7 @@ async def predict_cluster_load(cluster_id: int, db: Session = Depends(get_db)):
         pred_row = Prediction(
             cluster_id=cluster_id,
             ts=datetime.now(timezone.utc),
+            forecast_origin_ts=rows_chronological[-1]["ts"],
             horizon_seconds=HORIZON_SECONDS,
             predicted_request_rate=predicted,
             actual_request_rate=None,

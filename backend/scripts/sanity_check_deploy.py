@@ -36,7 +36,10 @@ def main():
 
     rows = db.scalars(
         select(Metric)
-        .where(Metric.cluster_id == cluster_id)
+        .where(
+            Metric.cluster_id == cluster_id,
+            Metric.source == "live_poller"
+        )
         .order_by(Metric.ts.desc())
         .limit(FETCH_ROWS)
     ).all()
@@ -47,6 +50,7 @@ def main():
 
     rows_chronological = [
         {
+            "ts": r.ts,
             "cpu_percent": r.cpu_percent,
             "memory_percent": r.memory_percent,
             "request_rate": r.request_rate,
@@ -60,7 +64,10 @@ def main():
     print(f"Most recent request_rate on record: {rows_chronological[-1]['request_rate']}")
 
     try:
-        predicted = predict_request_rate(rows_chronological)
+        predicted = predict_request_rate(
+            rows_chronological,
+            require_fresh=True
+        )
     except InsufficientDataError as e:
         print(f"FAIL: {e}")
         return

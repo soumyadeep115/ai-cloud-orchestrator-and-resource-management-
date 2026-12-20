@@ -63,6 +63,10 @@ class Prediction(Base):
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     cluster_id: Mapped[int] = mapped_column(ForeignKey("clusters.id", ondelete="CASCADE"), nullable=False)
     ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    forecast_origin_ts: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True
+    )
     horizon_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
     predicted_request_rate: Mapped[float | None] = mapped_column(Float)
     actual_request_rate: Mapped[float | None] = mapped_column(Float)

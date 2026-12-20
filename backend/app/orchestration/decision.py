@@ -441,7 +441,10 @@ def decide_scaling_action(cluster_id: int, commit: bool = False, current_replica
 
     with SessionLocal() as db:
         rows = db.scalars(
-            select(Metric).where(Metric.cluster_id == cluster_id)
+            select(Metric).where(
+                Metric.cluster_id == cluster_id,
+                Metric.source == "live_poller"
+            )
             .order_by(Metric.ts.desc()).limit(max(FETCH_ROWS, VOL_WINDOW_STEPS + 1))
         ).all()
         _now = datetime.now(timezone.utc)
@@ -453,7 +456,7 @@ def decide_scaling_action(cluster_id: int, commit: bool = False, current_replica
         ]
         rows_chrono = [
             {
-                "cpu_percent": r.cpu_percent, "memory_percent": r.memory_percent,
+                "ts": r.ts, "cpu_percent": r.cpu_percent, "memory_percent": r.memory_percent,
                 "request_rate": r.request_rate, "latency_ms": r.latency_ms,
             }
             for r in reversed(rows)
@@ -479,7 +482,7 @@ def decide_scaling_action(cluster_id: int, commit: bool = False, current_replica
         predicted = None
         if predict_request_rate is not None and not STATIC_ONLY:
             try:
-                predicted = predict_request_rate(rows_chrono)
+                predicted = predict_request_rate(rows_chrono, require_fresh=True)
             except InsufficientDataError:
                 predicted = None
 

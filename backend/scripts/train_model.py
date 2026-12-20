@@ -53,12 +53,31 @@ def feature_columns(df, prefixes):
     return cols
 
 
-def chronological_val_split(X, y, val_frac=0.2):
-    """Carve a validation slice off the END of the training set for early
-    stopping — chronological, never shuffled, same principle as the
-    original train/test split."""
+def chronological_val_split(X, y, live_df, val_frac=0.2):
+
     split_idx = int(len(X) * (1 - val_frac))
-    return X.iloc[:split_idx], X.iloc[split_idx:], y.iloc[:split_idx], y.iloc[split_idx:]
+
+    origin_ts = pd.to_datetime(
+        live_df["ts"], utc=True
+    )
+
+    target_ts = pd.to_datetime(
+        live_df["target_ts"], utc=True
+    )
+
+    val_start_ts = origin_ts.iloc[split_idx]
+
+    train_indices = np.flatnonzero(
+        (np.arange(len(X)) < split_idx)
+        & (target_ts < val_start_ts).to_numpy()
+    )
+
+    return (
+        X.iloc[train_indices],
+        X.iloc[split_idx:],
+        y.iloc[train_indices],
+        y.iloc[split_idx:]
+    )
 
 
 def evaluate(y_true, y_pred, label, naive_mae):
@@ -91,7 +110,11 @@ def main():
     X_live_train_full, y_live_train_full = live_train[live_cols], live_train["target"]
     X_live_test, y_live_test = live_test[live_cols], live_test["target"]
 
-    X_tr, X_val, y_tr, y_val = chronological_val_split(X_live_train_full, y_live_train_full)
+    X_tr, X_val, y_tr, y_val = chronological_val_split(
+        X_live_train_full,
+        y_live_train_full,
+        live_train
+    )
     
         # --- Spike-only sample weighting -----------------------------------
     # Deliberately NOT the same top-25% "transition" threshold used in
@@ -104,15 +127,24 @@ def main():
     SPIKE_WEIGHT = 5.0
     SPIKE_QUANTILE = 0.90
 
-    jump_full = (live_train["request_rate"] - live_train["request_rate_lag1"]).abs()
-    spike_threshold = jump_full.quantile(SPIKE_QUANTILE)
-    weights_full = np.where(jump_full >= spike_threshold, SPIKE_WEIGHT, 1.0)
+    jump_train = (
+        live_train.loc[X_tr.index, "request_rate"]
+        - live_train.loc[X_tr.index, "request_rate_lag1"]
+    ).abs()
 
-    split_idx = len(X_tr)
-    w_tr = weights_full[:split_idx]
+    spike_threshold = jump_train.quantile(SPIKE_QUANTILE)
 
-    print(f"Spike weighting: threshold={spike_threshold:.3f} (top {(1-SPIKE_QUANTILE)*100:.0f}% jump size), "
-          f"{int((weights_full >= SPIKE_WEIGHT).sum())} of {len(weights_full)} training rows upweighted to {SPIKE_WEIGHT}x")
+    w_tr = np.where(
+        jump_train >= spike_threshold,
+        SPIKE_WEIGHT,
+        1.0
+    )
+
+    print(
+        f"Spike weighting: threshold={spike_threshold:.3f}, "
+        f"{int((w_tr >= SPIKE_WEIGHT).sum())} of "
+        f"{len(w_tr)} training rows upweighted"
+    )
 
     model_scratch = xgb.XGBRegressor(
         n_estimators=500,          # high ceiling — early stopping decides the real number
@@ -138,12 +170,18 @@ def main():
     # Standardize both targets so pretraining (cpu_percent scale) and
     # fine-tuning (request_rate scale) share a comparable output range.
     trace_scaler = StandardScaler()
+
     y_trace_train_scaled = trace_scaler.fit_transform(
         trace_train[["target"]]
     ).ravel()
 
     live_scaler = StandardScaler()
-    y_live_train_scaled = live_scaler.fit_transform(
+
+    live_scaler.fit(
+        y_tr.values.reshape(-1, 1)
+    )
+
+    y_live_train_scaled = live_scaler.transform(
         y_live_train_full.values.reshape(-1, 1)
     ).ravel()
 
@@ -161,7 +199,9 @@ def main():
     # Fine-tune on the SCALED live target, continuing from the pretrained
     # booster — now both stages are on the same z-scored output range.
     X_tr_ft, X_val_ft, y_tr_ft, y_val_ft = chronological_val_split(
-        X_live_train_shared, pd.Series(y_live_train_scaled)
+        X_live_train_shared,
+        pd.Series(y_live_train_scaled),
+        live_train
     )
 
     finetune_model = xgb.XGBRegressor(
@@ -219,7 +259,11 @@ def main():
     X_stack_test = X_live_test.copy()
     X_stack_test["trace_cpu_trend_signal"] = trace_signal_test
 
-    X_tr_c, X_val_c, y_tr_c, y_val_c = chronological_val_split(X_stack_train, y_live_train_full)
+    X_tr_c, X_val_c, y_tr_c, y_val_c = chronological_val_split(
+        X_stack_train,
+        y_live_train_full,
+        live_train
+    )
 
     model_stacked = xgb.XGBRegressor(
         n_estimators=500, max_depth=3, learning_rate=0.03,

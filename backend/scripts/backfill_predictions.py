@@ -34,43 +34,77 @@ import numpy as np
 from app.database import SessionLocal
 from app.models import Prediction, Metric
 
+from app.ml.features import (
+    TARGET_TOLERANCE_SECONDS,
+    MAX_GAP_SECONDS
+)
+
 # How far off the target timestamp a metrics row is allowed to be and
 # still count as "the observed value at that time" — the poller's
 # 15s interval means the nearest real sample is usually within ~7.5s;
 # 30s gives headroom for a missed/delayed poll cycle.
-MATCH_TOLERANCE_SECONDS = 30
+MATCH_TOLERANCE_SECONDS = TARGET_TOLERANCE_SECONDS
 
 
-def find_nearest_metric(db, cluster_id, target_ts):
-    """Returns the metrics row for this cluster whose ts is closest to
-    target_ts, restricted to a window around it, or None if nothing
-    is close enough to trust as "the observed value at that time"."""
-    window_start = target_ts - timedelta(seconds=MATCH_TOLERANCE_SECONDS)
-    window_end = target_ts + timedelta(seconds=MATCH_TOLERANCE_SECONDS)
+def find_nearest_metric(db, cluster_id, origin_ts, target_ts):
+
+    window_start = target_ts - timedelta(
+        seconds=MATCH_TOLERANCE_SECONDS
+    )
+
+    window_end = target_ts + timedelta(
+        seconds=MATCH_TOLERANCE_SECONDS
+    )
 
     rows = db.scalars(
         select(Metric).where(
-            and_(
-                Metric.cluster_id == cluster_id,
-                Metric.ts >= window_start,
-                Metric.ts <= window_end,
-                Metric.request_rate.is_not(None),
-            )
-        )
+            Metric.cluster_id == cluster_id,
+            Metric.source == "live_poller",
+            Metric.ts >= origin_ts,
+            Metric.ts <= window_end
+        ).order_by(Metric.ts.asc())
     ).all()
 
-    if not rows:
+    if not rows or rows[0].ts != origin_ts:
         return None
 
-    # Pick whichever candidate is closest in time to the exact target
-    return min(rows, key=lambda r: abs((r.ts - target_ts).total_seconds()))
+    candidates = []
+    previous_ts = origin_ts
+
+    for row in rows[1:]:
+
+        gap = (row.ts - previous_ts).total_seconds()
+
+        if gap <= 0 or gap > MAX_GAP_SECONDS:
+            break
+
+        if (
+            window_start <= row.ts <= window_end
+            and row.request_rate is not None
+        ):
+            candidates.append(row)
+
+        previous_ts = row.ts
+
+    if not candidates:
+        return None
+
+    return min(
+        candidates,
+        key=lambda r: abs(
+            (r.ts - target_ts).total_seconds()
+        )
+    )
 
 
 def main():
     db = SessionLocal()
 
     pending = db.scalars(
-        select(Prediction).where(Prediction.actual_request_rate.is_(None))
+        select(Prediction).where(
+            Prediction.actual_request_rate.is_(None),
+            Prediction.forecast_origin_ts.is_not(None)
+        )
     ).all()
 
     print(f"Found {len(pending)} prediction(s) awaiting backfill.")
@@ -83,14 +117,21 @@ def main():
     now = datetime.now(timezone.utc)
 
     for pred in pending:
-        target_ts = pred.ts + timedelta(seconds=pred.horizon_seconds)
+        target_ts = pred.forecast_origin_ts + timedelta(
+            seconds=pred.horizon_seconds
+        )
 
-        if target_ts > now:
+        if target_ts + timedelta(seconds=MATCH_TOLERANCE_SECONDS) > now:
             # Horizon hasn't actually passed yet — nothing to backfill.
             still_too_early += 1
             continue
 
-        match = find_nearest_metric(db, pred.cluster_id, target_ts)
+        match = find_nearest_metric(
+            db,
+            pred.cluster_id,
+            pred.forecast_origin_ts,
+            target_ts
+        )
 
         if match is None:
             # No real observation close enough to target_ts to trust
@@ -110,7 +151,10 @@ def main():
     # Running accuracy across everything backfilled so far, not just
     # this run — gives a real, accumulating accuracy record.
     all_backfilled = db.scalars(
-        select(Prediction).where(Prediction.actual_request_rate.is_not(None))
+        select(Prediction).where(
+            Prediction.actual_request_rate.is_not(None),
+            Prediction.forecast_origin_ts.is_not(None)
+        )
     ).all()
 
     if all_backfilled:

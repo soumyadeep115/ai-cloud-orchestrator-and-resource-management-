@@ -14,20 +14,21 @@ import os
 import pandas as pd
 import xgboost as xgb
 
-LAGS = [1, 2, 3]
-ROLLING_WINDOW = 5
-# Must match LIVE_HORIZON from build_features.py at training time —
-# this is documentation only, the model itself doesn't need this value,
-# but the API response uses it to label what horizon this prediction covers.
-HORIZON_SECONDS = 60
+from .features import (
+    LAGS,
+    ROLLING_WINDOW,
+    LIVE_HORIZON_SECONDS,
+    MAX_GAP_SECONDS,
+    VALUE_COLS,
+    assign_sessions,
+    valid_history_mask,
+    add_live_history_features
+)
 
-VALUE_COLS = ["cpu_percent", "memory_percent", "request_rate", "latency_ms"]
+HORIZON_SECONDS = LIVE_HORIZON_SECONDS
 
-# Rows needed to compute the largest lag + full rolling window for the
-# most recent point: max(LAGS) + ROLLING_WINDOW - 1 = 3 + 5 - 1 = 7.
-# Fetch a couple extra as a safety margin against any gaps.
-MIN_ROWS_NEEDED = max(LAGS) + ROLLING_WINDOW - 1
-FETCH_ROWS = MIN_ROWS_NEEDED + 3
+MIN_ROWS_NEEDED = ROLLING_WINDOW
+FETCH_ROWS = 10
 
 _MODEL_PATH = os.path.join(os.path.dirname(__file__), "production_model.json")
 _model = xgb.XGBRegressor()
@@ -51,37 +52,63 @@ class InsufficientDataError(Exception):
     """Raised when there aren't enough recent rows to build features."""
 
 
-def build_latest_feature_row(rows_chronological: list[dict]) -> pd.DataFrame:
-    """rows_chronological: list of dicts (oldest -> newest), each with
-    cpu_percent/memory_percent/request_rate/latency_ms keys — as pulled
-    from the metrics table for one cluster, ordered by ts ascending.
-    Returns a single-row DataFrame of features for the most recent point,
-    or raises InsufficientDataError if there's not enough history."""
+def build_latest_feature_row(
+    rows_chronological: list[dict]
+) -> pd.DataFrame:
+
     if len(rows_chronological) < MIN_ROWS_NEEDED:
         raise InsufficientDataError(
-            f"Need at least {MIN_ROWS_NEEDED} recent rows to predict, got {len(rows_chronological)}"
+            f"Need at least {MIN_ROWS_NEEDED} recent observations."
         )
 
     df = pd.DataFrame(rows_chronological)
 
-    for col in VALUE_COLS:
-        for lag in LAGS:
-            df[f"{col}_lag{lag}"] = df[col].shift(lag)
-        df[f"{col}_roll_mean"] = df[col].rolling(ROLLING_WINDOW).mean()
-        df[f"{col}_roll_std"] = df[col].rolling(ROLLING_WINDOW).std()
+    if "ts" not in df.columns or df["ts"].isna().any():
+        raise InsufficientDataError(
+            "Missing observation timestamps."
+        )
+
+    df = assign_sessions(df)
+
+    if not valid_history_mask(df).iloc[-1]:
+        raise InsufficientDataError(
+            "Recent observations have inconsistent sampling intervals."
+        )
+
+    df = add_live_history_features(df)
 
     latest = df.iloc[[-1]][FEATURE_COLUMNS]
 
     if latest.isnull().any(axis=1).iloc[0]:
         raise InsufficientDataError(
-            "Most recent rows contain NULLs (e.g. cluster was briefly "
-            "unreachable) — cannot build a complete feature row yet."
+            "Recent observations contain missing values."
         )
 
     return latest
 
 
-def predict_request_rate(rows_chronological: list[dict]) -> float:
+def predict_request_rate(
+    rows_chronological: list[dict],
+    require_fresh: bool = False
+) -> float:
+
     features = build_latest_feature_row(rows_chronological)
+
+    if require_fresh:
+
+        latest_ts = pd.to_datetime(
+            rows_chronological[-1]["ts"], utc=True
+        )
+
+        age_seconds = (
+            pd.Timestamp.now(tz="UTC") - latest_ts
+        ).total_seconds()
+
+        if age_seconds < 0 or age_seconds > MAX_GAP_SECONDS:
+            raise InsufficientDataError(
+                f"Latest observation is stale: {age_seconds:.1f}s."
+            )
+
     pred = _model.predict(features)[0]
-    return max(0.0, float(pred))  # request_rate can't be negative
+
+    return max(0.0, float(pred))

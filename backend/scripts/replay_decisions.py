@@ -58,7 +58,7 @@ def context(df, i):
     lo = max(0, i - FETCH_ROWS + 1)
     ctx = df.loc[lo:i]
     ctx = ctx[ctx["seg"] == seg]
-    return ctx[VALUE_COLS].to_dict("records")
+    return ctx[["ts"] + VALUE_COLS].to_dict("records")
 
 
 def score(log):
